@@ -1,309 +1,316 @@
-name: Temporary Windows RDP Test Runner
+name: Temporary Linux RDP Test Runner
 
 on:
   workflow_dispatch:
 
 jobs:
-  rdp:
-    runs-on: windows-latest
+  linux-rdp:
+    runs-on: ubuntu-latest
     timeout-minutes: 330
 
     steps:
 
       # --------------------------------------------------
-      # 1. Download ngrok
+      # 1. Install Linux desktop + xRDP
       # --------------------------------------------------
-      - name: Download ngrok
-        shell: pwsh
+      - name: Install XFCE and xRDP
+        shell: bash
         run: |
-          $url = "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip"
-          $zip = "$env:RUNNER_TEMP\ngrok.zip"
+          set -e
 
-          Write-Host "Downloading ngrok..."
+          echo "Updating packages..."
 
-          Invoke-WebRequest `
-            -Uri $url `
-            -OutFile $zip
+          sudo apt-get update
 
-          if (-not (Test-Path $zip)) {
-            throw "Failed to download ngrok."
-          }
+          echo "Installing XFCE desktop and xRDP..."
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xfce4 \
+            xfce4-goodies \
+            xrdp \
+            dbus-x11
+
+          echo "XFCE and xRDP installed."
 
       # --------------------------------------------------
-      # 2. Extract ngrok
+      # 2. Configure XFCE for xRDP
       # --------------------------------------------------
-      - name: Extract ngrok
-        shell: pwsh
+      - name: Configure Linux desktop
+        shell: bash
         run: |
-          $zip = "$env:RUNNER_TEMP\ngrok.zip"
-          $dir = "$env:RUNNER_TEMP\ngrok"
+          set -e
 
-          Expand-Archive `
-            -Path $zip `
-            -DestinationPath $dir `
-            -Force
+          echo "Configuring XFCE..."
 
-          $ngrok = "$dir\ngrok.exe"
+          echo "startxfce4" > "$HOME/.xsession"
 
-          if (-not (Test-Path $ngrok)) {
-            throw "ngrok.exe was not found."
-          }
+          chmod +x "$HOME/.xsession"
 
-          & $ngrok version
+          # Make xRDP start XFCE
+          sudo cp /etc/xrdp/startwm.sh /etc/xrdp/startwm.sh.backup
 
-      # --------------------------------------------------
-      # 3. Authenticate ngrok
-      # --------------------------------------------------
-      - name: Authenticate ngrok
-        shell: pwsh
-        env:
-          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTH_TOKEN)) {
-            throw "NGROK_AUTH_TOKEN secret is missing."
-          }
+          sudo bash -c 'cat > /etc/xrdp/startwm.sh << "EOF"
+          #!/bin/sh
 
-          $ngrok = "$env:RUNNER_TEMP\ngrok\ngrok.exe"
+          export XDG_CURRENT_DESKTOP=XFCE
+          export XDG_CONFIG_DIRS=/etc/xdg/xdg-xfce:/etc/xdg/xdg-xubuntu:/etc/xdg:/etc/xdg
+          export XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share
 
-          & $ngrok config add-authtoken "$env:NGROK_AUTH_TOKEN"
+          startxfce4
+          EOF'
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "ngrok authentication failed."
-          }
+          sudo chmod +x /etc/xrdp/startwm.sh
 
-          Write-Host "ngrok authentication successful."
+          echo "XFCE configuration complete."
 
       # --------------------------------------------------
-      # 4. Enable Windows Remote Desktop
+      # 3. Configure runner password
       # --------------------------------------------------
-      - name: Enable Remote Desktop
-        shell: pwsh
-        run: |
-          Write-Host "Enabling Remote Desktop..."
-
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' `
-            -Value 0
-
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' `
-            -Value 1
-
-          Enable-NetFirewallRule `
-            -DisplayGroup 'Remote Desktop'
-
-          Set-Service `
-            -Name 'TermService' `
-            -StartupType Automatic
-
-          Start-Service `
-            -Name 'TermService'
-
-          Write-Host "Remote Desktop enabled."
-
-      # --------------------------------------------------
-      # 5. Configure RDP password
-      # --------------------------------------------------
-      - name: Set RDP password
-        shell: pwsh
+      - name: Set Linux RDP password
+        shell: bash
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret is missing."
-          }
+          set -e
 
-          $securePassword = ConvertTo-SecureString `
-            -String $env:RDP_PASSWORD `
-            -AsPlainText `
-            -Force
+          if [ -z "$RDP_PASSWORD" ]; then
+            echo "RDP_PASSWORD GitHub Secret is missing."
+            exit 1
+          fi
 
-          Set-LocalUser `
-            -Name "runneradmin" `
-            -Password $securePassword
+          echo "runner:$RDP_PASSWORD" | sudo chpasswd
 
-          Write-Host "RDP password configured."
+          echo "RDP password configured."
 
       # --------------------------------------------------
-      # 6. START NGROK AND KEEP IT ALIVE
+      # 4. Configure and start xRDP
       # --------------------------------------------------
-      - name: Start RDP tunnel and keep alive
-        shell: pwsh
+      - name: Start xRDP
+        shell: bash
         run: |
+          set -e
 
-          $ngrok = "$env:RUNNER_TEMP\ngrok\ngrok.exe"
-          $logFile = "$env:RUNNER_TEMP\ngrok.log"
-          $errorLog = "$env:RUNNER_TEMP\ngrok-error.log"
+          echo "Configuring xRDP..."
 
-          Remove-Item $logFile -Force -ErrorAction SilentlyContinue
-          Remove-Item $errorLog -Force -ErrorAction SilentlyContinue
+          sudo adduser xrdp ssl-cert || true
 
-          Write-Host ""
-          Write-Host "=============================================="
-          Write-Host "Starting ngrok..."
-          Write-Host "=============================================="
-          Write-Host ""
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
 
-          # Start ngrok.
-          # This process will remain alive while THIS step remains alive.
-          $ngrokProcess = Start-Process `
-            -FilePath $ngrok `
-            -ArgumentList "tcp 3389 --log=stdout" `
-            -RedirectStandardOutput $logFile `
-            -RedirectStandardError $errorLog `
-            -PassThru `
-            -WindowStyle Hidden
+          sleep 5
 
-          Write-Host "ngrok PID: $($ngrokProcess.Id)"
+          echo ""
+          echo "xRDP status:"
+          sudo systemctl --no-pager status xrdp || true
 
-          # Wait for ngrok API
-          $tunnel = $null
+          echo ""
+          echo "Checking port 3389..."
 
-          for ($i = 1; $i -le 30; $i++) {
+          if sudo ss -lntp | grep -q ":3389"; then
+            echo "SUCCESS: xRDP is listening on port 3389."
+          else
+            echo "ERROR: xRDP is not listening on port 3389."
+            sudo journalctl -u xrdp --no-pager -n 100
+            exit 1
+          fi
 
-            Start-Sleep -Seconds 2
+      # --------------------------------------------------
+      # 5. Download ngrok
+      # --------------------------------------------------
+      - name: Download ngrok
+        shell: bash
+        run: |
+          set -e
 
-            if ($ngrokProcess.HasExited) {
+          NGROK_DIR="$RUNNER_TEMP/ngrok"
 
-              Write-Host ""
-              Write-Host "ERROR: ngrok exited."
-              Write-Host ""
+          mkdir -p "$NGROK_DIR"
 
-              if (Test-Path $logFile) {
-                Get-Content $logFile
-              }
+          echo "Downloading ngrok..."
 
-              if (Test-Path $errorLog) {
-                Get-Content $errorLog
-              }
+          curl -L \
+            "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.zip" \
+            -o "$RUNNER_TEMP/ngrok.zip"
 
-              throw "ngrok exited unexpectedly."
-            }
+          unzip -o \
+            "$RUNNER_TEMP/ngrok.zip" \
+            -d "$NGROK_DIR"
 
-            try {
+          chmod +x "$NGROK_DIR/ngrok"
 
-              $response = Invoke-RestMethod `
-                -Uri "http://127.0.0.1:4040/api/tunnels" `
-                -TimeoutSec 5
+          "$NGROK_DIR/ngrok" version
 
-              $tunnel = $response.tunnels |
-                Where-Object {
-                  $_.proto -eq "tcp"
-                } |
-                Select-Object -First 1
+      # --------------------------------------------------
+      # 6. Authenticate ngrok
+      # --------------------------------------------------
+      - name: Authenticate ngrok
+        shell: bash
+        env:
+          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+        run: |
+          set -e
 
-              if ($tunnel) {
-                break
-              }
+          if [ -z "$NGROK_AUTH_TOKEN" ]; then
+            echo "NGROK_AUTH_TOKEN GitHub Secret is missing."
+            exit 1
+          fi
 
-            }
-            catch {
+          "$RUNNER_TEMP/ngrok/ngrok" \
+            config add-authtoken "$NGROK_AUTH_TOKEN"
 
-              Write-Host "Waiting for ngrok... ($i/30)"
+          echo "ngrok authentication successful."
 
-            }
-          }
+      # --------------------------------------------------
+      # 7. Start ngrok + keep same step alive
+      # --------------------------------------------------
+      - name: Start Linux RDP tunnel and keep alive
+        shell: bash
+        run: |
+          set -e
 
-          if (-not $tunnel) {
+          NGROK="$RUNNER_TEMP/ngrok/ngrok"
+          LOG="$RUNNER_TEMP/ngrok.log"
+          ERROR_LOG="$RUNNER_TEMP/ngrok-error.log"
 
-            Write-Host ""
-            Write-Host "=============================================="
-            Write-Host "NGROK FAILED"
-            Write-Host "=============================================="
+          rm -f "$LOG" "$ERROR_LOG"
 
-            if (Test-Path $logFile) {
-              Write-Host ""
-              Write-Host "ngrok output:"
-              Get-Content $logFile
-            }
+          echo ""
+          echo "=============================================="
+          echo "Starting ngrok..."
+          echo "=============================================="
+          echo ""
 
-            if (Test-Path $errorLog) {
-              Write-Host ""
-              Write-Host "ngrok errors:"
-              Get-Content $errorLog
-            }
+          "$NGROK" tcp 3389 --log=stdout \
+            > "$LOG" \
+            2> "$ERROR_LOG" &
 
-            throw "Could not obtain ngrok TCP tunnel."
-          }
+          NGROK_PID=$!
 
-          $rdpAddress = $tunnel.public_url -replace "^tcp://", ""
+          echo "ngrok PID: $NGROK_PID"
 
-          Write-Host ""
-          Write-Host ""
-          Write-Host "======================================================"
-          Write-Host "              WINDOWS RDP IS READY"
-          Write-Host "======================================================"
-          Write-Host ""
-          Write-Host "RDP SERVER : $rdpAddress"
-          Write-Host "RDP USER   : runneradmin"
-          Write-Host "RDP PASSWORD: The value stored in RDP_PASSWORD"
-          Write-Host ""
-          Write-Host "======================================================"
-          Write-Host ""
-          Write-Host "IMPORTANT:"
-          Write-Host "Keep this GitHub Actions job running while using RDP."
-          Write-Host ""
-          Write-Host "======================================================"
-          Write-Host ""
+          TUNNEL=""
+
+          for i in {1..30}; do
+
+            sleep 2
+
+            if ! kill -0 "$NGROK_PID" 2>/dev/null; then
+
+              echo ""
+              echo "ERROR: ngrok stopped unexpectedly."
+              echo ""
+
+              echo "===== ngrok output ====="
+              cat "$LOG" 2>/dev/null || true
+
+              echo ""
+              echo "===== ngrok errors ====="
+              cat "$ERROR_LOG" 2>/dev/null || true
+
+              exit 1
+            fi
+
+            TUNNEL=$(curl -s \
+              --max-time 5 \
+              http://127.0.0.1:4040/api/tunnels \
+              | python3 -c '
+          import sys,json
+          try:
+              data=json.load(sys.stdin)
+              tunnels=data.get("tunnels",[])
+              tcp=[x for x in tunnels if x.get("proto")=="tcp"]
+              print(tcp[0]["public_url"] if tcp else "")
+          except:
+              print("")
+          ')
+
+            if [ -n "$TUNNEL" ]; then
+              break
+            fi
+
+            echo "Waiting for ngrok... ($i/30)"
+
+          done
+
+          if [ -z "$TUNNEL" ]; then
+
+            echo ""
+            echo "=============================================="
+            echo "NGROK FAILED"
+            echo "=============================================="
+
+            echo ""
+            echo "ngrok output:"
+            cat "$LOG" 2>/dev/null || true
+
+            echo ""
+            echo "ngrok errors:"
+            cat "$ERROR_LOG" 2>/dev/null || true
+
+            exit 1
+          fi
+
+          RDP_ADDRESS="${TUNNEL#tcp://}"
+
+          echo ""
+          echo ""
+          echo "======================================================"
+          echo "             LINUX RDP IS READY"
+          echo "======================================================"
+          echo ""
+          echo "RDP SERVER : $RDP_ADDRESS"
+          echo "RDP USER   : runner"
+          echo "RDP PASSWORD: Your RDP_PASSWORD GitHub Secret"
+          echo ""
+          echo "DESKTOP    : Ubuntu + XFCE"
+          echo ""
+          echo "======================================================"
+          echo ""
+          echo "Keep this GitHub Actions job running while using RDP."
+          echo ""
 
           # ------------------------------------------------
-          # KEEP THIS SAME STEP ALIVE
+          # KEEP NGROK AND THE RUNNER ALIVE
           # ------------------------------------------------
 
-          while ($true) {
+          while true; do
 
-            Start-Sleep -Seconds 60
+            sleep 60
 
-            if ($ngrokProcess.HasExited) {
+            if ! kill -0 "$NGROK_PID" 2>/dev/null; then
 
-              Write-Host ""
-              Write-Host "WARNING: ngrok process has stopped!"
-              Write-Host ""
+              echo ""
+              echo "ERROR: ngrok process stopped."
+              echo ""
 
-              if (Test-Path $logFile) {
-                Get-Content $logFile
-              }
+              cat "$LOG" 2>/dev/null || true
+              cat "$ERROR_LOG" 2>/dev/null || true
 
-              if (Test-Path $errorLog) {
-                Get-Content $errorLog
-              }
+              exit 1
+            fi
 
-              throw "ngrok stopped."
-            }
+            CURRENT_TUNNEL=$(curl -s \
+              --max-time 5 \
+              http://127.0.0.1:4040/api/tunnels \
+              | python3 -c '
+          import sys,json
+          try:
+              data=json.load(sys.stdin)
+              tunnels=data.get("tunnels",[])
+              tcp=[x for x in tunnels if x.get("proto")=="tcp"]
+              print(tcp[0]["public_url"] if tcp else "")
+          except:
+              print("")
+          ')
 
-            try {
+            if [ -n "$CURRENT_TUNNEL" ]; then
 
-              $response = Invoke-RestMethod `
-                -Uri "http://127.0.0.1:4040/api/tunnels" `
-                -TimeoutSec 5
+              echo "$(date '+%Y-%m-%d %H:%M:%S') - Linux RDP tunnel active: $CURRENT_TUNNEL"
 
-              $tcp = $response.tunnels |
-                Where-Object {
-                  $_.proto -eq "tcp"
-                } |
-                Select-Object -First 1
+            else
 
-              if ($tcp) {
+              echo "$(date '+%Y-%m-%d %H:%M:%S') - WARNING: tunnel not found"
 
-                Write-Host ""
-                Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - RDP tunnel active: $($tcp.public_url)"
+            fi
 
-              }
-              else {
-
-                Write-Host "WARNING: TCP tunnel not found."
-
-              }
-
-            }
-            catch {
-
-              Write-Host ""
-              Write-Host "WARNING: ngrok API check failed."
-              Write-Host $_.Exception.Message
-              Write-Host ""
-
-            }
-          }
+          done
