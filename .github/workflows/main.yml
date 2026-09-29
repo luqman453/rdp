@@ -10,6 +10,9 @@ jobs:
 
     steps:
 
+      # --------------------------------------------------
+      # 1. Download ngrok
+      # --------------------------------------------------
       - name: Download ngrok
         shell: pwsh
         run: |
@@ -23,9 +26,12 @@ jobs:
             -OutFile $zip
 
           if (-not (Test-Path $zip)) {
-            throw "ngrok download failed."
+            throw "Failed to download ngrok."
           }
 
+      # --------------------------------------------------
+      # 2. Extract ngrok
+      # --------------------------------------------------
       - name: Extract ngrok
         shell: pwsh
         run: |
@@ -45,13 +51,16 @@ jobs:
 
           & $ngrok version
 
+      # --------------------------------------------------
+      # 3. Authenticate ngrok
+      # --------------------------------------------------
       - name: Authenticate ngrok
         shell: pwsh
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTH_TOKEN)) {
-            throw "NGROK_AUTH_TOKEN GitHub Secret is missing."
+            throw "NGROK_AUTH_TOKEN secret is missing."
           }
 
           $ngrok = "$env:RUNNER_TEMP\ngrok\ngrok.exe"
@@ -62,6 +71,11 @@ jobs:
             throw "ngrok authentication failed."
           }
 
+          Write-Host "ngrok authentication successful."
+
+      # --------------------------------------------------
+      # 4. Enable Windows Remote Desktop
+      # --------------------------------------------------
       - name: Enable Remote Desktop
         shell: pwsh
         run: |
@@ -89,13 +103,16 @@ jobs:
 
           Write-Host "Remote Desktop enabled."
 
+      # --------------------------------------------------
+      # 5. Configure RDP password
+      # --------------------------------------------------
       - name: Set RDP password
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD GitHub Secret is missing."
+            throw "RDP_PASSWORD secret is missing."
           }
 
           $securePassword = ConvertTo-SecureString `
@@ -109,56 +126,60 @@ jobs:
 
           Write-Host "RDP password configured."
 
-      - name: Start ngrok tunnel
+      # --------------------------------------------------
+      # 6. START NGROK AND KEEP IT ALIVE
+      # --------------------------------------------------
+      - name: Start RDP tunnel and keep alive
         shell: pwsh
         run: |
 
           $ngrok = "$env:RUNNER_TEMP\ngrok\ngrok.exe"
-          $log = "$env:RUNNER_TEMP\ngrok.log"
+          $logFile = "$env:RUNNER_TEMP\ngrok.log"
           $errorLog = "$env:RUNNER_TEMP\ngrok-error.log"
 
-          Remove-Item $log -Force -ErrorAction SilentlyContinue
+          Remove-Item $logFile -Force -ErrorAction SilentlyContinue
           Remove-Item $errorLog -Force -ErrorAction SilentlyContinue
 
-          Write-Host "Starting ngrok TCP tunnel..."
+          Write-Host ""
+          Write-Host "=============================================="
+          Write-Host "Starting ngrok..."
+          Write-Host "=============================================="
+          Write-Host ""
 
-          # Prevent GitHub Actions process cleanup
-          # from killing the ngrok process when this step ends.
-          $env:RUNNER_TRACKING_ID = $null
-
-          $process = Start-Process `
+          # Start ngrok.
+          # This process will remain alive while THIS step remains alive.
+          $ngrokProcess = Start-Process `
             -FilePath $ngrok `
             -ArgumentList "tcp 3389 --log=stdout" `
-            -RedirectStandardOutput $log `
+            -RedirectStandardOutput $logFile `
             -RedirectStandardError $errorLog `
             -PassThru `
             -WindowStyle Hidden
 
-          Write-Host "ngrok PID: $($process.Id)"
+          Write-Host "ngrok PID: $($ngrokProcess.Id)"
 
+          # Wait for ngrok API
           $tunnel = $null
 
-          for ($i = 1; $i -le 45; $i++) {
+          for ($i = 1; $i -le 30; $i++) {
 
             Start-Sleep -Seconds 2
 
-            if ($process.HasExited) {
+            if ($ngrokProcess.HasExited) {
 
               Write-Host ""
-              Write-Host "ERROR: ngrok exited unexpectedly."
+              Write-Host "ERROR: ngrok exited."
               Write-Host ""
 
-              if (Test-Path $log) {
-                Write-Host "===== ngrok output ====="
-                Get-Content $log
+              if (Test-Path $logFile) {
+                Get-Content $logFile
               }
 
               if (Test-Path $errorLog) {
-                Write-Host "===== ngrok error ====="
                 Get-Content $errorLog
               }
 
-              throw "ngrok stopped unexpectedly."
+              throw "ngrok exited unexpectedly."
             }
 
             try {
@@ -179,97 +200,78 @@ jobs:
 
             }
             catch {
-              Write-Host "Waiting for ngrok API... attempt $i/45"
+
+              Write-Host "Waiting for ngrok... ($i/30)"
+
             }
           }
 
           if (-not $tunnel) {
 
             Write-Host ""
-            Write-Host "===== ngrok output ====="
+            Write-Host "=============================================="
+            Write-Host "NGROK FAILED"
+            Write-Host "=============================================="
 
-            if (Test-Path $log) {
-              Get-Content $log
+            if (Test-Path $logFile) {
+              Write-Host ""
+              Write-Host "ngrok output:"
+              Get-Content $logFile
             }
 
-            Write-Host ""
-            Write-Host "===== ngrok error ====="
-
             if (Test-Path $errorLog) {
+              Write-Host ""
+              Write-Host "ngrok errors:"
               Get-Content $errorLog
             }
 
-            throw "Could not create ngrok TCP tunnel."
+            throw "Could not obtain ngrok TCP tunnel."
           }
 
-          $address = $tunnel.public_url -replace "^tcp://", ""
+          $rdpAddress = $tunnel.public_url -replace "^tcp://", ""
 
           Write-Host ""
-          Write-Host "================================================"
-          Write-Host "          WINDOWS RDP IS READY"
-          Write-Host "================================================"
           Write-Host ""
-          Write-Host "RDP SERVER : $address"
+          Write-Host "======================================================"
+          Write-Host "              WINDOWS RDP IS READY"
+          Write-Host "======================================================"
+          Write-Host ""
+          Write-Host "RDP SERVER : $rdpAddress"
           Write-Host "RDP USER   : runneradmin"
-          Write-Host "RDP PASSWORD: Your RDP_PASSWORD GitHub Secret"
+          Write-Host "RDP PASSWORD: The value stored in RDP_PASSWORD"
           Write-Host ""
-          Write-Host "================================================"
+          Write-Host "======================================================"
+          Write-Host ""
+          Write-Host "IMPORTANT:"
+          Write-Host "Keep this GitHub Actions job running while using RDP."
+          Write-Host ""
+          Write-Host "======================================================"
           Write-Host ""
 
-      - name: Verify ngrok is still alive
-        shell: pwsh
-        run: |
-          Start-Sleep -Seconds 5
-
-          try {
-
-            $response = Invoke-RestMethod `
-              -Uri "http://127.0.0.1:4040/api/tunnels" `
-              -TimeoutSec 5
-
-            $tcp = $response.tunnels |
-              Where-Object {
-                $_.proto -eq "tcp"
-              } |
-              Select-Object -First 1
-
-            if (-not $tcp) {
-              throw "TCP tunnel not found."
-            }
-
-            Write-Host ""
-            Write-Host "SUCCESS!"
-            Write-Host "ngrok is still running."
-            Write-Host "RDP address: $($tcp.public_url)"
-            Write-Host ""
-
-          }
-          catch {
-
-            Write-Host "ngrok verification failed."
-
-            if (Test-Path "$env:RUNNER_TEMP\ngrok.log") {
-              Get-Content "$env:RUNNER_TEMP\ngrok.log"
-            }
-
-            throw
-          }
-
-      - name: Keep runner alive
-        shell: pwsh
-        run: |
-
-          Write-Host ""
-          Write-Host "=============================================="
-          Write-Host "RDP RUNNER IS READY"
-          Write-Host "=============================================="
-          Write-Host ""
-          Write-Host "Keep this workflow running while using RDP."
-          Write-Host ""
+          # ------------------------------------------------
+          # KEEP THIS SAME STEP ALIVE
+          # ------------------------------------------------
 
           while ($true) {
 
             Start-Sleep -Seconds 60
+
+            if ($ngrokProcess.HasExited) {
+
+              Write-Host ""
+              Write-Host "WARNING: ngrok process has stopped!"
+              Write-Host ""
+
+              if (Test-Path $logFile) {
+                Get-Content $logFile
+              }
+
+              if (Test-Path $errorLog) {
+                Get-Content $errorLog
+              }
+
+              throw "ngrok stopped."
+            }
 
             try {
 
@@ -285,21 +287,23 @@ jobs:
 
               if ($tcp) {
 
-                Write-Host `
-                  "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - RDP tunnel active: $($tcp.public_url)"
+                Write-Host ""
+                Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - RDP tunnel active: $($tcp.public_url)"
 
               }
               else {
 
-                Write-Host "WARNING: TCP tunnel disappeared."
+                Write-Host "WARNING: TCP tunnel not found."
 
               }
 
             }
             catch {
 
-              Write-Host `
-                "ERROR: ngrok API unavailable: $($_.Exception.Message)"
+              Write-Host ""
+              Write-Host "WARNING: ngrok API check failed."
+              Write-Host $_.Exception.Message
+              Write-Host ""
 
             }
           }
