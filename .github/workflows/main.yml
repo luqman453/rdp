@@ -1,41 +1,316 @@
-name: CI
+name: Temporary Linux RDP Test Runner
 
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
 
 jobs:
-
-  build:
-
-    runs-on: windows-latest
+  linux-rdp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
 
     steps:
 
-    # Step 1: Download the latest ngrok version
-    - name: Download Latest Ngrok
-      run: Invoke-WebRequest https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip -OutFile ngrok.zip
+      # --------------------------------------------------
+      # 1. Install Linux desktop + xRDP
+      # --------------------------------------------------
+      - name: Install XFCE and xRDP
+        shell: bash
+        run: |
+          set -e
 
-    # Step 2: Extract the ngrok archive
-    - name: Extract Ngrok
-      run: Expand-Archive ngrok.zip -DestinationPath .
+          echo "Updating packages..."
 
-    # Step 3: Authenticate ngrok with your token
-    - name: Authenticate Ngrok
-      run: .\ngrok.exe authtoken $Env:NGROK_AUTH_TOKEN
-      env:
-        NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+          sudo apt-get update
 
-    # Step 4: Enable Terminal Services for Remote Desktop
-    - name: Enable Remote Desktop
-      run: |
-        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
-        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          echo "Installing XFCE desktop and xRDP..."
 
-    # Step 5: Set Remote Desktop User Authentication
-    - run: Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xfce4 \
+            xfce4-goodies \
+            xrdp \
+            dbus-x11
 
-    # Step 6: Set Local User Password
-    - run: Set-LocalUser -Name "runneradmin" -Password (ConvertTo-SecureString -AsPlainText "Shani*.12" -Force)
+          echo "XFCE and xRDP installed."
 
-    # Step 7: Create Ngrok Tunnel
-    - name: Create Ngrok Tunnel
-      run: .\ngrok.exe tcp 3389
+      # --------------------------------------------------
+      # 2. Configure XFCE for xRDP
+      # --------------------------------------------------
+      - name: Configure Linux desktop
+        shell: bash
+        run: |
+          set -e
+
+          echo "Configuring XFCE..."
+
+          echo "startxfce4" > "$HOME/.xsession"
+
+          chmod +x "$HOME/.xsession"
+
+          # Make xRDP start XFCE
+          sudo cp /etc/xrdp/startwm.sh /etc/xrdp/startwm.sh.backup
+
+          sudo bash -c 'cat > /etc/xrdp/startwm.sh << "EOF"
+          #!/bin/sh
+
+          export XDG_CURRENT_DESKTOP=XFCE
+          export XDG_CONFIG_DIRS=/etc/xdg/xdg-xfce:/etc/xdg/xdg-xubuntu:/etc/xdg:/etc/xdg
+          export XDG_DATA_DIRS=/usr/share/xfce4:/usr/local/share:/usr/share
+
+          startxfce4
+          EOF'
+
+          sudo chmod +x /etc/xrdp/startwm.sh
+
+          echo "XFCE configuration complete."
+
+      # --------------------------------------------------
+      # 3. Configure runner password
+      # --------------------------------------------------
+      - name: Set Linux RDP password
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          set -e
+
+          if [ -z "$RDP_PASSWORD" ]; then
+            echo "RDP_PASSWORD GitHub Secret is missing."
+            exit 1
+          fi
+
+          echo "runner:$RDP_PASSWORD" | sudo chpasswd
+
+          echo "RDP password configured."
+
+      # --------------------------------------------------
+      # 4. Configure and start xRDP
+      # --------------------------------------------------
+      - name: Start xRDP
+        shell: bash
+        run: |
+          set -e
+
+          echo "Configuring xRDP..."
+
+          sudo adduser xrdp ssl-cert || true
+
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+          sleep 5
+
+          echo ""
+          echo "xRDP status:"
+          sudo systemctl --no-pager status xrdp || true
+
+          echo ""
+          echo "Checking port 3389..."
+
+          if sudo ss -lntp | grep -q ":3389"; then
+            echo "SUCCESS: xRDP is listening on port 3389."
+          else
+            echo "ERROR: xRDP is not listening on port 3389."
+            sudo journalctl -u xrdp --no-pager -n 100
+            exit 1
+          fi
+
+      # --------------------------------------------------
+      # 5. Download ngrok
+      # --------------------------------------------------
+      - name: Download ngrok
+        shell: bash
+        run: |
+          set -e
+
+          NGROK_DIR="$RUNNER_TEMP/ngrok"
+
+          mkdir -p "$NGROK_DIR"
+
+          echo "Downloading ngrok..."
+
+          curl -L \
+            "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.zip" \
+            -o "$RUNNER_TEMP/ngrok.zip"
+
+          unzip -o \
+            "$RUNNER_TEMP/ngrok.zip" \
+            -d "$NGROK_DIR"
+
+          chmod +x "$NGROK_DIR/ngrok"
+
+          "$NGROK_DIR/ngrok" version
+
+      # --------------------------------------------------
+      # 6. Authenticate ngrok
+      # --------------------------------------------------
+      - name: Authenticate ngrok
+        shell: bash
+        env:
+          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+        run: |
+          set -e
+
+          if [ -z "$NGROK_AUTH_TOKEN" ]; then
+            echo "NGROK_AUTH_TOKEN GitHub Secret is missing."
+            exit 1
+          fi
+
+          "$RUNNER_TEMP/ngrok/ngrok" \
+            config add-authtoken "$NGROK_AUTH_TOKEN"
+
+          echo "ngrok authentication successful."
+
+      # --------------------------------------------------
+      # 7. Start ngrok + keep same step alive
+      # --------------------------------------------------
+      - name: Start Linux RDP tunnel and keep alive
+        shell: bash
+        run: |
+          set -e
+
+          NGROK="$RUNNER_TEMP/ngrok/ngrok"
+          LOG="$RUNNER_TEMP/ngrok.log"
+          ERROR_LOG="$RUNNER_TEMP/ngrok-error.log"
+
+          rm -f "$LOG" "$ERROR_LOG"
+
+          echo ""
+          echo "=============================================="
+          echo "Starting ngrok..."
+          echo "=============================================="
+          echo ""
+
+          "$NGROK" tcp 3389 --log=stdout \
+            > "$LOG" \
+            2> "$ERROR_LOG" &
+
+          NGROK_PID=$!
+
+          echo "ngrok PID: $NGROK_PID"
+
+          TUNNEL=""
+
+          for i in {1..30}; do
+
+            sleep 2
+
+            if ! kill -0 "$NGROK_PID" 2>/dev/null; then
+
+              echo ""
+              echo "ERROR: ngrok stopped unexpectedly."
+              echo ""
+
+              echo "===== ngrok output ====="
+              cat "$LOG" 2>/dev/null || true
+
+              echo ""
+              echo "===== ngrok errors ====="
+              cat "$ERROR_LOG" 2>/dev/null || true
+
+              exit 1
+            fi
+
+            TUNNEL=$(curl -s \
+              --max-time 5 \
+              http://127.0.0.1:4040/api/tunnels \
+              | python3 -c '
+          import sys,json
+          try:
+              data=json.load(sys.stdin)
+              tunnels=data.get("tunnels",[])
+              tcp=[x for x in tunnels if x.get("proto")=="tcp"]
+              print(tcp[0]["public_url"] if tcp else "")
+          except:
+              print("")
+          ')
+
+            if [ -n "$TUNNEL" ]; then
+              break
+            fi
+
+            echo "Waiting for ngrok... ($i/30)"
+
+          done
+
+          if [ -z "$TUNNEL" ]; then
+
+            echo ""
+            echo "=============================================="
+            echo "NGROK FAILED"
+            echo "=============================================="
+
+            echo ""
+            echo "ngrok output:"
+            cat "$LOG" 2>/dev/null || true
+
+            echo ""
+            echo "ngrok errors:"
+            cat "$ERROR_LOG" 2>/dev/null || true
+
+            exit 1
+          fi
+
+          RDP_ADDRESS="${TUNNEL#tcp://}"
+
+          echo ""
+          echo ""
+          echo "======================================================"
+          echo "             LINUX RDP IS READY"
+          echo "======================================================"
+          echo ""
+          echo "RDP SERVER : $RDP_ADDRESS"
+          echo "RDP USER   : runner"
+          echo "RDP PASSWORD: Your RDP_PASSWORD GitHub Secret"
+          echo ""
+          echo "DESKTOP    : Ubuntu + XFCE"
+          echo ""
+          echo "======================================================"
+          echo ""
+          echo "Keep this GitHub Actions job running while using RDP."
+          echo ""
+
+          # ------------------------------------------------
+          # KEEP NGROK AND THE RUNNER ALIVE
+          # ------------------------------------------------
+
+          while true; do
+
+            sleep 60
+
+            if ! kill -0 "$NGROK_PID" 2>/dev/null; then
+
+              echo ""
+              echo "ERROR: ngrok process stopped."
+              echo ""
+
+              cat "$LOG" 2>/dev/null || true
+              cat "$ERROR_LOG" 2>/dev/null || true
+
+              exit 1
+            fi
+
+            CURRENT_TUNNEL=$(curl -s \
+              --max-time 5 \
+              http://127.0.0.1:4040/api/tunnels \
+              | python3 -c '
+          import sys,json
+          try:
+              data=json.load(sys.stdin)
+              tunnels=data.get("tunnels",[])
+              tcp=[x for x in tunnels if x.get("proto")=="tcp"]
+              print(tcp[0]["public_url"] if tcp else "")
+          except:
+              print("")
+          ')
+
+            if [ -n "$CURRENT_TUNNEL" ]; then
+
+              echo "$(date '+%Y-%m-%d %H:%M:%S') - Linux RDP tunnel active: $CURRENT_TUNNEL"
+
+            else
+
+              echo "$(date '+%Y-%m-%d %H:%M:%S') - WARNING: tunnel not found"
+
+            fi
+
+          done
